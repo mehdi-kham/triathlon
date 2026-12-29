@@ -23,7 +23,18 @@ FORMATS = {
 }
 SPORTS = ["Natation", "Vélo", "Course", "Brick", "Renfo", "Repos"]
 OBJECTIFS = ["Finir", "Finir à l'aise", "Chrono"]
-SEANCE_COLUMNS = ["Date", "Sport", "Duree (min)", "Distance", "Allure", "RPE", "Notes"]
+SEANCE_COLUMNS = [
+    "Date",
+    "Sport",
+    "Duree (min)",
+    "Duree",
+    "Distance",
+    "Unite",
+    "Allure",
+    "Vitesse (km/h)",
+    "RPE",
+    "Notes",
+]
 DEFAULT_START = date(2027, 1, 3)
 
 
@@ -51,10 +62,14 @@ def save_profil(profil: dict) -> None:
     PROFIL_PATH.write_text(json.dumps(profil, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _empty_seances() -> pd.DataFrame:
+    return pd.DataFrame(columns=SEANCE_COLUMNS)
+
+
 def load_seances() -> pd.DataFrame:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not SEANCES_PATH.exists():
-        df = pd.DataFrame(columns=SEANCE_COLUMNS)
+        df = _empty_seances()
         df.to_csv(SEANCES_PATH, index=False)
         return df
     df = pd.read_csv(SEANCES_PATH)
@@ -64,7 +79,13 @@ def load_seances() -> pd.DataFrame:
     df = df[SEANCE_COLUMNS].copy()
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     df["Duree (min)"] = pd.to_numeric(df["Duree (min)"], errors="coerce").fillna(0)
+    df["Distance"] = pd.to_numeric(df["Distance"], errors="coerce")
+    df["Vitesse (km/h)"] = pd.to_numeric(df["Vitesse (km/h)"], errors="coerce")
     df["RPE"] = pd.to_numeric(df["RPE"], errors="coerce")
+    df["Duree"] = df.apply(
+        lambda row: row["Duree"] if pd.notna(row["Duree"]) and str(row["Duree"]).strip() else format_duration(float(row["Duree (min)"] or 0) * 60),
+        axis=1,
+    )
     return df.dropna(subset=["Date"]).sort_values("Date", ascending=False).reset_index(drop=True)
 
 
@@ -87,6 +108,85 @@ def week_bounds(today: date | None = None) -> tuple[date, date]:
     today = today or date.today()
     start = today - timedelta(days=today.weekday())
     return start, start + timedelta(days=6)
+
+
+def duration_seconds(minutes: int | float, seconds: int | float = 0) -> float:
+    return max(0.0, float(minutes) * 60 + float(seconds))
+
+
+def format_duration(total_seconds: float) -> str:
+    total = int(round(max(0.0, total_seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+def format_pace(total_seconds: float, distance: float) -> str | None:
+    if distance <= 0 or total_seconds <= 0:
+        return None
+    pace = total_seconds / distance
+    minutes = int(pace // 60)
+    seconds = int(round(pace % 60))
+    if seconds == 60:
+        minutes += 1
+        seconds = 0
+    return f"{minutes}:{seconds:02d}"
+
+
+def speed_kmh(distance_km: float, total_seconds: float) -> float | None:
+    if distance_km <= 0 or total_seconds <= 0:
+        return None
+    return round(distance_km / (total_seconds / 3600), 2)
+
+
+def course_metrics(distance_km: float, total_seconds: float) -> dict:
+    pace = format_pace(total_seconds, distance_km)
+    return {
+        "Duree (min)": round(total_seconds / 60, 2),
+        "Duree": format_duration(total_seconds),
+        "Distance": round(distance_km, 3),
+        "Unite": "km",
+        "Allure": f"{pace}/km" if pace else None,
+        "Vitesse (km/h)": speed_kmh(distance_km, total_seconds),
+    }
+
+
+def natation_metrics(distance_m: float, total_seconds: float) -> dict:
+    pace = format_pace(total_seconds, distance_m / 100) if distance_m else None
+    return {
+        "Duree (min)": round(total_seconds / 60, 2),
+        "Duree": format_duration(total_seconds),
+        "Distance": round(distance_m, 0),
+        "Unite": "m",
+        "Allure": f"{pace}/100 m" if pace else None,
+        "Vitesse (km/h)": speed_kmh(distance_m / 1000, total_seconds),
+    }
+
+
+def velo_metrics(distance_km: float, total_seconds: float) -> dict:
+    vitesse = speed_kmh(distance_km, total_seconds)
+    pace = format_pace(total_seconds, distance_km)
+    return {
+        "Duree (min)": round(total_seconds / 60, 2),
+        "Duree": format_duration(total_seconds),
+        "Distance": round(distance_km, 2),
+        "Unite": "km",
+        "Allure": f"{pace}/km" if pace else None,
+        "Vitesse (km/h)": vitesse,
+    }
+
+
+def simple_metrics(total_seconds: float) -> dict:
+    return {
+        "Duree (min)": round(total_seconds / 60, 2),
+        "Duree": format_duration(total_seconds),
+        "Distance": None,
+        "Unite": None,
+        "Allure": None,
+        "Vitesse (km/h)": None,
+    }
 
 
 def weekly_plan(format_course: str, semaines_restantes: int | None, seances_semaine: int) -> list[dict]:
@@ -165,6 +265,28 @@ def inject_css() -> None:
     )
 
 
+def _format_distance(row: pd.Series) -> str:
+    if pd.isna(row.get("Distance")):
+        return "—"
+    unite = row.get("Unite") or ""
+    value = float(row["Distance"])
+    if unite == "m":
+        return f"{int(value)} m"
+    if unite == "km":
+        return f"{value:g} km"
+    return str(row.get("Distance"))
+
+
+def display_seances(df: pd.DataFrame) -> pd.DataFrame:
+    display = df.copy()
+    display["Date"] = pd.to_datetime(display["Date"]).dt.strftime("%d/%m/%Y")
+    display["Distance"] = df.apply(_format_distance, axis=1)
+    display["Vitesse (km/h)"] = df["Vitesse (km/h)"].map(lambda v: f"{v:.1f}" if pd.notna(v) else "—")
+    display["Allure"] = df["Allure"].fillna("—")
+    cols = ["Date", "Sport", "Distance", "Duree", "Allure", "Vitesse (km/h)", "RPE", "Notes"]
+    return display[cols]
+
+
 def render_dashboard(profil: dict, seances: pd.DataFrame) -> None:
     st.title("Prépa triathlon")
     start_date = parse_date(profil.get("date_debut", "")) or DEFAULT_START
@@ -195,6 +317,7 @@ def render_dashboard(profil: dict, seances: pd.DataFrame) -> None:
     if seances.empty:
         volume = 0
         nb = 0
+        semaine = seances
     else:
         mask = (seances["Date"].dt.date >= start) & (seances["Date"].dt.date <= end)
         semaine = seances[mask]
@@ -227,13 +350,35 @@ def render_dashboard(profil: dict, seances: pd.DataFrame) -> None:
     else:
         st.info("Prépa en cours. Ajoute la date de course dans Profil pour le compte à rebours.")
 
+    st.subheader("Volume de la semaine par sport")
+    if semaine.empty:
+        st.caption("Pas encore de séance cette semaine.")
+    else:
+        rows = []
+        for sport, group in semaine.groupby("Sport"):
+            distance = group["Distance"].sum(min_count=1)
+            unite = group["Unite"].dropna().iloc[0] if group["Unite"].notna().any() else ""
+            if pd.notna(distance) and unite == "m":
+                dist_txt = f"{int(distance)} m"
+            elif pd.notna(distance) and unite == "km":
+                dist_txt = f"{distance:g} km"
+            else:
+                dist_txt = "—"
+            rows.append(
+                {
+                    "Sport": sport,
+                    "Séances": int(len(group)),
+                    "Durée": format_duration(float(group["Duree (min)"].sum()) * 60),
+                    "Distance": dist_txt,
+                }
+            )
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
     st.subheader("Dernières séances")
     if seances.empty:
         st.info("Aucune séance enregistrée pour le moment.")
     else:
-        display = seances.head(8).copy()
-        display["Date"] = display["Date"].dt.strftime("%d/%m/%Y")
-        st.dataframe(display, hide_index=True, use_container_width=True)
+        st.dataframe(display_seances(seances.head(8)), hide_index=True, use_container_width=True)
 
     if not seances.empty:
         chart = seances.copy()
@@ -243,70 +388,148 @@ def render_dashboard(profil: dict, seances: pd.DataFrame) -> None:
         st.bar_chart(volume_hebdo, color="#0F766E")
 
 
+def _duration_inputs(prefix: str, default_min: int = 50) -> float:
+    col1, col2 = st.columns(2)
+    minutes = col1.number_input("Durée (min)", min_value=0, max_value=600, value=default_min, step=1, key=f"{prefix}_min")
+    seconds = col2.number_input("Secondes", min_value=0, max_value=59, value=0, step=1, key=f"{prefix}_sec")
+    return duration_seconds(minutes, seconds)
+
+
 def render_seances(seances: pd.DataFrame, profil: dict) -> pd.DataFrame:
     st.title("Séances")
     start_date = parse_date(profil.get("date_debut", "")) or DEFAULT_START
     st.caption(
-        f"Ajoute une séance après l'entraînement. Début de prépa : {start_date.strftime('%d/%m/%Y')}."
+        "Saisis toujours la même chose selon le sport : distance + temps. "
+        "L'allure ou la vitesse se calcule toute seule."
     )
 
-    with st.form("ajout_seance", clear_on_submit=True):
-        col1, col2, col3 = st.columns(3)
-        default_day = max(date.today(), start_date)
-        jour = col1.date_input("Date", value=default_day)
-        sport = col2.selectbox("Sport", SPORTS)
-        duree = col3.number_input("Durée (min)", min_value=0, max_value=600, value=45, step=5)
-        col4, col5, col6 = st.columns(3)
-        distance = col4.text_input("Distance", placeholder="ex. 1 500 m ou 20 km")
-        allure = col5.text_input("Allure", placeholder="ex. 1:50/100 m ou 5:30/km")
-        rpe = col6.slider("RPE (effort ressenti)", min_value=1, max_value=10, value=5)
-        notes = st.text_input("Notes", placeholder="sensations, matériel, météo…")
-        submitted = st.form_submit_button("Enregistrer la séance", use_container_width=True)
+    default_day = max(date.today(), start_date)
+    col_date, col_sport = st.columns(2)
+    jour = col_date.date_input("Date", value=default_day)
+    sport = col_sport.selectbox("Sport", SPORTS)
 
-    if submitted:
-        nouvelle = pd.DataFrame(
-            [
-                {
-                    "Date": pd.Timestamp(jour),
-                    "Sport": sport,
-                    "Duree (min)": int(duree),
-                    "Distance": distance,
-                    "Allure": allure,
-                    "RPE": int(rpe),
-                    "Notes": notes,
-                }
-            ]
-        )
-        seances = pd.concat([nouvelle, seances], ignore_index=True)
-        save_seances(seances)
-        st.success("Séance enregistrée.")
-        st.rerun()
+    metrics = simple_metrics(0)
+    notes = ""
+    rpe = 5
+    can_save = True
+    error = ""
+
+    if sport == "Course":
+        st.markdown("**Course** — exemple : 10 km en 50 min → 5:00/km")
+        distance_km = st.number_input("Distance (km)", min_value=0.0, max_value=100.0, value=10.0, step=0.1)
+        total_seconds = _duration_inputs("course", 50)
+        metrics = course_metrics(distance_km, total_seconds)
+        c1, c2 = st.columns(2)
+        c1.metric("Allure", metrics["Allure"] or "—")
+        c2.metric("Vitesse", f"{metrics['Vitesse (km/h)']} km/h" if metrics["Vitesse (km/h)"] else "—")
+        can_save = distance_km > 0 and total_seconds > 0
+        error = "Indique une distance et une durée pour calculer l'allure."
+    elif sport == "Natation":
+        st.markdown("**Natation** — exemple : 2 000 m en 40 min → 2:00/100 m")
+        distance_m = st.number_input("Distance (m)", min_value=0, max_value=10000, value=2000, step=50)
+        total_seconds = _duration_inputs("nat", 40)
+        metrics = natation_metrics(distance_m, total_seconds)
+        st.metric("Allure", metrics["Allure"] or "—")
+        can_save = distance_m > 0 and total_seconds > 0
+        error = "Indique une distance et une durée pour calculer l'allure."
+    elif sport == "Vélo":
+        st.markdown("**Vélo** — exemple : 30 km en 1 h → 30,0 km/h")
+        distance_km = st.number_input("Distance (km)", min_value=0.0, max_value=300.0, value=30.0, step=0.5)
+        total_seconds = _duration_inputs("velo", 60)
+        metrics = velo_metrics(distance_km, total_seconds)
+        c1, c2 = st.columns(2)
+        c1.metric("Vitesse", f"{metrics['Vitesse (km/h)']} km/h" if metrics["Vitesse (km/h)"] else "—")
+        c2.metric("Allure", metrics["Allure"] or "—")
+        can_save = distance_km > 0 and total_seconds > 0
+        error = "Indique une distance et une durée pour calculer la vitesse."
+    elif sport == "Brick":
+        st.markdown("**Enchaînement** — vélo puis course, comme en course.")
+        st.markdown("Vélo")
+        velo_km = st.number_input("Distance vélo (km)", min_value=0.0, max_value=300.0, value=20.0, step=0.5)
+        velo_seconds = _duration_inputs("brick_velo", 40)
+        velo = velo_metrics(velo_km, velo_seconds)
+        st.markdown("Course")
+        cap_km = st.number_input("Distance course (km)", min_value=0.0, max_value=50.0, value=5.0, step=0.1)
+        cap_seconds = _duration_inputs("brick_cap", 25)
+        cap = course_metrics(cap_km, cap_seconds)
+        total_seconds = velo_seconds + cap_seconds
+        metrics = {
+            "Duree (min)": round(total_seconds / 60, 2),
+            "Duree": format_duration(total_seconds),
+            "Distance": round(velo_km + cap_km, 2),
+            "Unite": "km",
+            "Allure": f"Vélo {velo['Vitesse (km/h)']} km/h · Course {cap['Allure']}" if velo["Vitesse (km/h)"] and cap["Allure"] else None,
+            "Vitesse (km/h)": velo["Vitesse (km/h)"],
+        }
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Vitesse vélo", f"{velo['Vitesse (km/h)']} km/h" if velo["Vitesse (km/h)"] else "—")
+        c2.metric("Allure course", cap["Allure"] or "—")
+        c3.metric("Durée totale", metrics["Duree"])
+        can_save = velo_km > 0 and cap_km > 0 and velo_seconds > 0 and cap_seconds > 0
+        error = "Indique distance et durée pour le vélo et la course."
+        notes_prefix = f"Vélo {velo_km:g} km en {format_duration(velo_seconds)} · Course {cap_km:g} km en {format_duration(cap_seconds)}"
+    elif sport == "Renfo":
+        total_seconds = _duration_inputs("renfo", 35)
+        metrics = simple_metrics(total_seconds)
+        can_save = total_seconds > 0
+        error = "Indique une durée."
+    else:
+        metrics = simple_metrics(0)
+        can_save = True
+
+    rpe = st.slider("RPE (effort ressenti)", min_value=1, max_value=10, value=5)
+    notes = st.text_input("Notes", placeholder="sensations, matériel, météo…")
+    if sport == "Brick" and can_save:
+        notes = f"{notes_prefix}" + (f" · {notes}" if notes else "")
+
+    if st.button("Enregistrer la séance", type="primary", use_container_width=True):
+        if not can_save:
+            st.error(error)
+        else:
+            nouvelle = pd.DataFrame(
+                [
+                    {
+                        "Date": pd.Timestamp(jour),
+                        "Sport": sport,
+                        "RPE": int(rpe) if sport != "Repos" else None,
+                        "Notes": notes,
+                        **metrics,
+                    }
+                ]
+            )
+            seances = pd.concat([nouvelle, seances], ignore_index=True)
+            save_seances(seances)
+            st.success("Séance enregistrée.")
+            st.rerun()
 
     st.subheader("Historique")
     if seances.empty:
         st.info("Pas encore de séance.")
         return seances
 
-    edited = st.data_editor(
-        seances,
-        num_rows="dynamic",
-        hide_index=True,
-        use_container_width=True,
-        column_config={
-            "Date": st.column_config.DateColumn("Date", format="DD/MM/YYYY"),
-            "Sport": st.column_config.SelectboxColumn("Sport", options=SPORTS),
-            "Duree (min)": st.column_config.NumberColumn("Durée (min)", min_value=0, step=5),
-            "RPE": st.column_config.NumberColumn("RPE", min_value=1, max_value=10, step=1),
-        },
-        key="editeur_seances",
-    )
-    edited["Date"] = pd.to_datetime(edited["Date"], errors="coerce")
-    comparable = edited.dropna(subset=["Date"]).reset_index(drop=True)
-    current = seances.reset_index(drop=True)
-    if not comparable.equals(current):
-        save_seances(comparable)
-        st.toast("Historique mis à jour.")
-        st.rerun()
+    st.dataframe(display_seances(seances), hide_index=True, use_container_width=True)
+    with st.expander("Corriger ou supprimer une séance"):
+        edited = st.data_editor(
+            seances,
+            num_rows="dynamic",
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "Date": st.column_config.DateColumn("Date", format="DD/MM/YYYY"),
+                "Sport": st.column_config.SelectboxColumn("Sport", options=SPORTS),
+                "RPE": st.column_config.NumberColumn("RPE", min_value=1, max_value=10, step=1),
+            },
+            key="editeur_seances",
+        )
+        edited["Date"] = pd.to_datetime(edited["Date"], errors="coerce")
+        comparable = edited.dropna(subset=["Date"]).reset_index(drop=True)
+        current = seances.reset_index(drop=True)
+        if st.button("Enregistrer les corrections", use_container_width=True):
+            save_seances(comparable)
+            st.toast("Historique mis à jour.")
+            st.rerun()
+        elif not comparable.equals(current):
+            st.caption("Des modifications ne sont pas encore enregistrées.")
     return seances
 
 

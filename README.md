@@ -22,3 +22,11 @@ L'app s'ouvre sur [http://localhost:8503](http://localhost:8503).
 
 - `data/profil.json` : course, format, objectif, date de début
 - `data/seances.csv` : historique des séances
+
+## Saisie des séances
+
+Toujours distance + temps, selon le sport :
+- Course : km + durée → allure `/km`
+- Natation : mètres + durée → allure `/100 m`
+- Vélo : km + durée → vitesse `km/h`
+- Brick : vélo puis course, les deux allures sont calculées
